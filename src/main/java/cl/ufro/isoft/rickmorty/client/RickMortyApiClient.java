@@ -7,6 +7,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.function.IntFunction;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.stereotype.Component;
@@ -15,12 +16,15 @@ import org.springframework.web.client.RestClient;
 
 /**
  * Cliente HTTP compartido para consultar los endpoints oficiales de la Rick and Morty API.
- * Centraliza paginación y consultas por lote para evitar peticiones innecesarias.
+ * Centraliza paginación, consultas por lote y reintento breve ante HTTP 429.
  */
 @Component
 public class RickMortyApiClient {
 
     private static final int MAX_IDS_PER_BATCH = 100;
+    private static final int MAX_RATE_LIMIT_RETRIES = 4;
+    private static final long RATE_LIMIT_BACKOFF_MS = 2000L;
+    private static final long PAGE_DELAY_MS = 120L;
 
     private final RestClient restClient;
 
@@ -47,10 +51,10 @@ public class RickMortyApiClient {
     private void fetchCharacterBatch(List<Integer> batch, List<ApiCharacter> target) {
         try {
             if (batch.size() == 1) {
-                ApiCharacter single = restClient.get()
+                ApiCharacter single = executeWithRetry(() -> restClient.get()
                         .uri("/character/{id}", batch.get(0))
                         .retrieve()
-                        .body(ApiCharacter.class);
+                        .body(ApiCharacter.class));
                 if (single != null) {
                     target.add(single);
                 }
@@ -60,10 +64,10 @@ public class RickMortyApiClient {
             String joinedIds = batch.stream()
                     .map(String::valueOf)
                     .collect(Collectors.joining(","));
-            ApiCharacter[] array = restClient.get()
+            ApiCharacter[] array = executeWithRetry(() -> restClient.get()
                     .uri("/character/" + joinedIds)
                     .retrieve()
-                    .body(ApiCharacter[].class);
+                    .body(ApiCharacter[].class));
             if (array != null) {
                 target.addAll(Arrays.asList(array));
             }
@@ -78,14 +82,14 @@ public class RickMortyApiClient {
      */
     public Optional<SpeciesCharactersPage> getCharactersBySpecies(String species) {
         return fetchAllPages(
-                page -> restClient.get()
+                page -> executeWithRetry(() -> restClient.get()
                         .uri(uriBuilder -> uriBuilder
                                 .path("/character/")
                                 .queryParam("species", species)
                                 .queryParam("page", page)
                                 .build())
                         .retrieve()
-                        .body(new ParameterizedTypeReference<PagedResponse<ApiCharacter>>() {})
+                        .body(new ParameterizedTypeReference<PagedResponse<ApiCharacter>>() {}))
         ).map(paged -> new SpeciesCharactersPage(paged.totalCount(), paged.items()));
     }
 
@@ -94,10 +98,10 @@ public class RickMortyApiClient {
      */
     public Optional<ApiLocation> getLocationById(int id) {
         try {
-            ApiLocation location = restClient.get()
+            ApiLocation location = executeWithRetry(() -> restClient.get()
                     .uri("/location/{id}", id)
                     .retrieve()
-                    .body(ApiLocation.class);
+                    .body(ApiLocation.class));
             return Optional.ofNullable(location);
         } catch (HttpClientErrorException.NotFound ex) {
             return Optional.empty();
@@ -111,14 +115,14 @@ public class RickMortyApiClient {
     public List<ApiEpisode> getEpisodesBySeason(int season) {
         String seasonPrefix = String.format("S%02d", season);
         return fetchAllPages(
-                page -> restClient.get()
+                page -> executeWithRetry(() -> restClient.get()
                         .uri(uriBuilder -> uriBuilder
                                 .path("/episode/")
                                 .queryParam("episode", seasonPrefix)
                                 .queryParam("page", page)
                                 .build())
                         .retrieve()
-                        .body(new ParameterizedTypeReference<PagedResponse<ApiEpisode>>() {})
+                        .body(new ParameterizedTypeReference<PagedResponse<ApiEpisode>>() {}))
         ).map(CollectedPages::items).orElse(Collections.emptyList());
     }
 
@@ -140,6 +144,9 @@ public class RickMortyApiClient {
 
         int totalPages = firstPage.info().pages();
         for (int page = 2; page <= totalPages; page++) {
+            if (totalPages > 3) {
+                sleepMillis(PAGE_DELAY_MS);
+            }
             PagedResponse<T> nextPage = pageFetcher.apply(page);
             if (nextPage != null && nextPage.results() != null) {
                 allItems.addAll(nextPage.results());
@@ -147,6 +154,27 @@ public class RickMortyApiClient {
         }
 
         return Optional.of(new CollectedPages<>(firstPage.info().count(), allItems));
+    }
+
+    private <T> T executeWithRetry(Supplier<T> call) {
+        for (int attempt = 0; ; attempt++) {
+            try {
+                return call.get();
+            } catch (HttpClientErrorException.TooManyRequests ex) {
+                if (attempt >= MAX_RATE_LIMIT_RETRIES) {
+                    throw ex;
+                }
+                sleepMillis(RATE_LIMIT_BACKOFF_MS * (attempt + 1));
+            }
+        }
+    }
+
+    private void sleepMillis(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private record CollectedPages<T>(int totalCount, List<T> items) {}
