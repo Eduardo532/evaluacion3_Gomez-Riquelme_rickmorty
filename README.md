@@ -23,7 +23,7 @@ Incluye:
 
 Complete esta tabla antes de comenzar:
 
-| Integrante | Usuario GitHub | Desafíos |
-|------------|----------------|----------|
-|            |                | 1 y 3    |
-|            |                | 2 y 4    |
+| Integrante      | Usuario GitHub | Desafíos |
+|-----------------|----------------|----------|
+| Javier Riquelme | JavierRm136    | 1 y 3    |
+| Eduardo Gómez   | Eduardo532     | 2 y 4    |
